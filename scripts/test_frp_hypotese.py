@@ -114,6 +114,22 @@ def main():
     typ = (d.Ap13 >= d.Ap13.median()) & (d.pop0313 < 0)
     print("  Ap sterkt + nedgang mot resten, Frp 2013–25:", round(d.dFrp1325[typ].mean(), 1), round(d.dFrp1325[~typ].mean(), 1))
 
+    print("\nVEIEN Ap → Sp → Frp: områder der alle tre bevegelsene er synlige")
+    spfall, ap_opp = d.Sp21 - d.Sp25, d.Ap25 - d.Ap21
+    vei = d[(d.dSp1321 >= 5) & (d.dAp1321 <= -5) & (spfall >= 5)]
+    ap_lav, frp_mer = vei.Ap25 < vei.Ap13, vei.dFrp1325 > 0
+    print(f"  Ap ned og Sp opp minst 5 pp 2013–21, Sp ned minst 5 pp 2021–25: {len(vei)} områder, "
+          f"{100 * vei.n21.sum() / d.n21.sum():.0f} % av stemmene i 2021")
+    print(f"  Ap under 2013-nivå og Frp over i 2025: {(ap_lav & frp_mer).sum()}")
+    print(f"  Frp vant mer enn Ap 2021–25: {(vei.dFrp2125 > ap_opp[vei.index]).sum()}")
+    tydelig = vei[(vei.Ap25 - vei.Ap13 <= -5) & (vei.dFrp1325 >= 5)]
+    print(f"  Ap minst 5 pp under 2013 og Frp minst 5 pp over: {len(tydelig)}")
+    for i, navn in ((vei.index, "vei"), (d.index.difference(vei.index), "resten")):
+        print("  samlet", navn, {f"{p}{y}": round(float(samlet(d, i, p, y)), 1) for p in ("Ap", "Sp", "Frp", "H") for y in (13, 21, 25)})
+    e = d.assign(spfall=spfall, hfall=d.H21 - d.H25, ap_opp=ap_opp)
+    for y in ("dFrp2125", "ap_opp"):
+        reg(f"{y} ~ spfall + hfall + Frp21 + Ap21 + pop0313 + lnpop + C(fylke)", e, ["spfall", "hfall"])
+
     print("\nANDØY")
     r = d.loc["1871"]
     print(r[["pop0313", "pop1325", "losnet", "dFrp1325", "dFrp2125"]].astype(float).round(1).to_dict())
