@@ -1,31 +1,35 @@
 #!/usr/bin/env python3
 """
-hent_data.py – Prosesserer SSB-data lastet ned via Claude Code MCP-verktøy.
+hent_data.py – Regner SSBs valg- og befolkningstall om til én fast kommuneinndeling.
 
-DATAKILDER (lastet ned via SSB MCP i Claude Code-sesjon):
-  - SSB 08092: Stortingsvalg 1989–2025, per kommune, Godkjente røyster
-    Codelist: vs_KommunValg (alle historiske kommunekoder)
-    Parter: 01 Ap, 02 FrP, 03 Høyre, 04 KrF, 05 Sp, 06 SV, 07 V, 08 MDG, 55 Rødt
-  - SSB 01180: Kommunestyrevalg 1987–2023, per kommune, Godkjente stemmer
-    Codelist: vs_KommunerV (alle historiske kommunekoder)
-  - SSB 07459: Befolkning 1986–2026, kommuner 2024 (agg_KommSummer = sammenslåtte tidsserier)
+DATAKILDER (rå uttrekk fra SSB, opprinnelige kommunekoder, i data/raw/ssb/):
+  - 08092_stortingsvalg.csv            Godkjente stemmer 1989–2025. Alle partier for 1989 og
+                                       2013–2025, de ni største for årene imellom
+  - 08092_hele_landet.csv              Landstall, brukt som fasit
+  - 08093_stemmeberettigede.csv        Stemmeberettigede 2013–2025
+  - 01180_kommunestyrevalg.csv         Ni partier, 1987–2023
+  - 01180_kommunestyrevalg_totalt.csv  Alle lister samlet, 2011–2023
+  - 07459_befolkning_kommsummer.csv    SSBs egen omregning (agg_KommSummer) til 2024-kommuner
+  - 07459_befolkning_utvalg.csv        Folketall på opprinnelige koder. Alle år for delte
+                                       kommuner, utvalgte år for resten
 
-KOMMUNESTRUKTUR:
-  Mål: 2024-struktur (357 kommuner)
-  Metode: navnematch + grenser_mapping.csv (1987–1998) + regelbasert for 2020-reform
+KOMMUNEINNDELING:
+  2024-kommuner, med tre unntak. SSB regner ikke om kommuner som er delt, og stemmene kan
+  ikke fordeles på de nye kommunene. Områdene slås derfor sammen for alle år (SAMLEOMRAADER).
+  Resultatet er 353 sammenlignbare enheter.
 
-UTDATA:
-  data/processed/stortingsvalg_2024.csv
-  data/processed/kommunestyrevalg_2024.csv
-  data/processed/befolkning_2024.csv
-  data/processed/kom_mapping.csv
+UTDATA (data/processed/):
+  stortingsvalg_2024.csv, kommunestyrevalg_2024.csv   total_stemmer/prosent = av de ni partiene
+  befolkning_2024.csv, kom_mapping.csv
+  vedum_stortingsvalg.csv                             2013–2025, prosent av ALLE godkjente stemmer
+
+Scriptet stopper hvis landstall eller folketall ikke stemmer med SSB.
 
 Bruk:
-  python scripts/hent_data.py [--tool-results-dir PATH]
+  python scripts/hent_data.py
 """
 
 import csv
-import json
 import re
 import sys
 from collections import defaultdict
@@ -39,35 +43,31 @@ PROCESSED_DIR = PROJECT / "data" / "processed"
 GRENSER_CSV = RAW_DIR / "grenser_mapping.csv"
 SUPPLEMENT_CSV = RAW_DIR / "kommunereform_mapping.csv"
 
-# Rå nedlastede JSON-filer fra SSB MCP (Claude Code tool-results)
-DEFAULT_TOOL_RESULTS = Path(
-    "/root/.claude/projects/-home-user-valg-analyser"
-    "/b8ff7b50-64c1-5dbc-80eb-7dfe0ec83326/tool-results"
-)
+SSB_DIR = RAW_DIR / "ssb"
+
+# Kommuner som ble delt, og som derfor bare kan sammenlignes over tid som ett område:
+#   Tysfjord (1850)  → Narvik og Hamarøy, 2020
+#   Snillfjord (1613) → Heim, Hitra og Orkland, 2020
+#   Ålesund (1507)   → Ålesund og Haram, 2024
+SAMLEOMRAADER = {
+    "1875": "1806",
+    "5056": "5055", "5059": "5055",
+    "1580": "1508",
+}
+SAMLENAVN = {
+    "1806": "Narvik og Hamarøy",
+    "5055": "Heim, Hitra og Orkland",
+    "1508": "Ålesund og Haram",
+}
+ANTALL_ENHETER = 353
+VEDUM_AAR = [2013, 2017, 2021, 2025]
 
 PARTIES = {
     "01": "Ap", "02": "FrP", "03": "Høyre", "04": "KrF",
     "05": "Sp", "06": "SV", "07": "Venstre", "08": "MDG", "55": "Rødt",
 }
 
-STORTINGSVALG_YEARS  = [1989, 1993, 1997, 2001, 2005, 2009, 2013, 2017, 2021, 2025]
-KOMMUNEVALG_YEARS    = [1987, 1991, 1995, 1999, 2003, 2007, 2011, 2015, 2019, 2023]
-
 # ─── Parsing helpers ──────────────────────────────────────────────────────────
-
-_RE_ELEK = re.compile(
-    r'^(\d{4})\s+(.+?)(?:\s+\((-?\d{4})?(?:-(\d{4})?)?\))?$'
-)
-# Matches:
-#   "0101 Halden (-2019)"       → code=0101, name=Halden, start=None, end=2019
-#   "0105 Sarpsborg (1992-2019)"→ code=0105, name=Sarpsborg, start=1992, end=2019
-#   "3101 Halden"               → code=3101, name=Halden, start=None, end=None
-#   "3001 Halden (2020-2023)"   → code=3001, name=Halden, start=2020, end=2023
-
-_RE_ELEK2 = re.compile(
-    r'^(\d{4})\s+(.+?)(?:\s+\((-?\d{4})?(?:-(\d{4})?)?\))?$'
-)
-
 
 def parse_election_region(label: str):
     """
@@ -110,124 +110,31 @@ def parse_election_region(label: str):
     return code, name, start_year, end_year
 
 
-def parse_pop_region(label: str):
-    """
-    Parse 'K-CODE NAME' labels from population data (agg_KommSummer).
-    Returns (code4, name).
-    """
-    m = re.match(r'^K-(\d{4})\s+(.+)$', label.strip())
-    if m:
-        return m.group(1), m.group(2).strip()
-    return None, label
-
-
-def extract_year(tid: str) -> int:
-    """'1989 1989' → 1989"""
-    return int(tid.split()[0])
-
-
-def extract_party(parti: str) -> str:
-    """'01 Arbeiderpartiet' → '01'"""
-    return parti.split()[0]
-
-
-# ─── File identification ───────────────────────────────────────────────────────
-
-def load_tool_result(path: Path) -> dict | None:
-    """Load a tool-result JSON file. Returns None if not valid SSB data."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict) or "rows" not in data:
-            return None
-        meta = data.get("metadata", {})
-        if meta.get("tableId") not in ("08092", "01180", "07459"):
-            return None
-        return data
-    except Exception:
-        return None
-
-
-def identify_dataset(data: dict) -> tuple[str, int | None]:
-    """
-    Returns (table_id, year) where year is None for multi-year population data.
-    """
-    table_id = data["metadata"]["tableId"]
-    rows = [r for r in data["rows"] if any(v is not None for k, v in r.items() if k not in ("Tid", "Region", "PolitParti"))]
-    if not rows:
-        rows = data["rows"]
-    if rows:
-        year = extract_year(rows[0]["Tid"])
-    else:
-        year = None
-    if table_id == "07459":
-        year = None  # multi-year
-    return table_id, year
-
-
 # ─── Data loading ─────────────────────────────────────────────────────────────
 
-def load_all_files(tool_results_dir: Path):
-    """
-    Load and classify all MCP tool-result files.
-    Returns:
-      election_rows: list of dicts {table, year, code, name, start_yr, end_yr, party, votes}
-      pop_rows: list of dicts {code, name, year, befolkning}
-    """
-    election_rows = []
-    pop_rows = []
-    loaded = 0
-    skipped = 0
+def les_ssb(filnavn: str) -> list:
+    with open(SSB_DIR / filnavn, encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
 
-    for f in sorted(tool_results_dir.glob("mcp-7c19f76f*.txt")):
-        data = load_tool_result(f)
-        if data is None:
-            skipped += 1
-            continue
 
-        table_id, year = identify_dataset(data)
-        loaded += 1
-
-        for row in data["rows"]:
-            region_label = row.get("Region", "")
-
-            if table_id == "07459":
-                # Population data
-                code, name = parse_pop_region(region_label)
-                if not code:
-                    continue
-                yr = extract_year(row["Tid"])
-                val = row.get("Personer1")
-                if val is not None:
-                    pop_rows.append({
-                        "code": code, "name": name,
-                        "year": yr, "befolkning": int(val),
-                    })
-
-            else:
-                # Election data
-                code, name, start_yr, end_yr = parse_election_region(region_label)
-                if not code:
-                    continue
-                party = extract_party(row.get("PolitParti", ""))
-                if party not in PARTIES:
-                    continue
-                yr = year or extract_year(row["Tid"])
-                val = row.get("Godkjente1")
-                if val is not None:
-                    election_rows.append({
-                        "table": table_id,
-                        "year": yr,
-                        "code": code, "name": name,
-                        "start_yr": start_yr, "end_yr": end_yr,
-                        "party": party,
-                        "votes": int(val),
-                    })
-
-    print(f"  Lastet {loaded} filer, hoppet over {skipped}")
-    print(f"  Valgdata: {len(election_rows):,} rader (ikke-null)")
-    print(f"  Befolkning: {len(pop_rows):,} rader")
-    return election_rows, pop_rows
+def load_elections() -> list:
+    """Leser valgtallene. Samme kommune, år og parti to ganger er en feil, ikke noe å summere."""
+    rows, sett = [], set()
+    for table, filnavn in [("08092", "08092_stortingsvalg.csv"),
+                           ("01180", "01180_kommunestyrevalg.csv")]:
+        for r in les_ssb(filnavn):
+            code, name, start_yr, end_yr = parse_election_region(r["region"])
+            key = (table, code, int(r["aar"]), r["parti"])
+            if key in sett:
+                raise ValueError(f"Dobbel rad i {filnavn}: {key}")
+            sett.add(key)
+            rows.append({
+                "table": table, "year": key[2], "code": code, "name": name,
+                "start_yr": start_yr, "end_yr": end_yr,
+                "party": r["parti"], "votes": int(r["stemmer"]),
+            })
+    print(f"  Valgdata: {len(rows):,} rader")
+    return rows
 
 
 # ─── Municipality code mapping ────────────────────────────────────────────────
@@ -286,6 +193,9 @@ def load_grenser_mapping() -> tuple[dict, dict]:
         with open(csv_path, encoding="utf-8") as f:
             reader = csv.DictReader(f)
             for row in reader:
+                # Små arealoverføringer flytter ikke hele kommunen
+                if row.get("type") and row["type"] != "sammenslåing":
+                    continue
                 old = row["gammelt_nr"].strip('"').strip()
                 new = row["nytt_nr"].strip('"').strip()
                 if old and new and old != new:
@@ -393,7 +303,8 @@ def build_municipality_mapping(
 
     mapping = {}
     for code in region_index:
-        mapping[code] = resolve(code)
+        target = resolve(code)
+        mapping[code] = SAMLEOMRAADER.get(target, target)
 
     mapped = sum(1 for v in mapping.values() if v is not None)
     total = len(mapping)
@@ -450,7 +361,9 @@ def aggregate_election(
         target = mapping.get(code)
         if target is not None and target not in code2024_names:
             # Use the name from the target code's own entry if available
-            if target in region_index:
+            if target in SAMLENAVN:
+                code2024_names[target] = SAMLENAVN[target]
+            elif target in region_index:
                 code2024_names[target] = region_index[target]["name"]
             else:
                 code2024_names[target] = data["name"]
@@ -460,7 +373,7 @@ def aggregate_election(
     skipped = 0
 
     for r in election_rows:
-        if r["table"] != table_id:
+        if r["table"] != table_id or r["party"] not in PARTIES:
             continue
         target = mapping.get(r["code"])
         if target is None:
@@ -471,6 +384,12 @@ def aggregate_election(
 
     if skipped:
         print(f"  {table_id}: {skipped:,} rader hoppet over (ukjent mapping)")
+
+    # Partier som ikke fikk stemmer i kommunen, skal stå med 0 og ikke mangle
+    stilte = {(aar, parti) for (_, aar, parti), n in agg.items() if n}
+    for kom2024 in set(mapping.values()) - {None}:
+        for aar, parti in stilte:
+            agg.setdefault((kom2024, aar, parti), 0)
 
     # Build output
     rows = []
@@ -505,16 +424,90 @@ def add_totals_and_pct(rows: list) -> list:
 
 # ─── Population ───────────────────────────────────────────────────────────────
 
-def process_population(pop_rows: list) -> list:
-    """Population data is already aggregated to 2024 codes by agg_KommSummer.
-    Deduplicate in case multiple SSB downloads covered overlapping years."""
-    seen = {}
-    for r in pop_rows:
-        key = (r["code"], r["year"])
-        if key not in seen:
-            seen[key] = {"kom2024": r["code"], "navn": r["name"],
-                         "aar": r["year"], "befolkning": r["befolkning"]}
-    return sorted(seen.values(), key=lambda r: (r["kom2024"], r["aar"]))
+def process_population(mapping: dict) -> list:
+    """SSBs omregnede tall, men samleområdene summeres fra de opprinnelige kommunene.
+    SSB har 0 for delte kommuner før delingen."""
+    rows, samlet = [], defaultdict(int)
+    for r in les_ssb("07459_befolkning_kommsummer.csv"):
+        if SAMLEOMRAADER.get(r["kom2024"], r["kom2024"]) not in SAMLENAVN:
+            rows.append({"kom2024": r["kom2024"], "navn": r["navn"],
+                         "aar": int(r["aar"]), "befolkning": int(r["befolkning"])})
+    for r in les_ssb("07459_befolkning_utvalg.csv"):
+        kom = mapping.get(r["region"][:4])
+        if kom in SAMLENAVN:
+            samlet[kom, int(r["aar"])] += int(r["befolkning"])
+    rows += [{"kom2024": k, "navn": SAMLENAVN[k], "aar": aar, "befolkning": n}
+             for (k, aar), n in samlet.items()]
+    return sorted(rows, key=lambda r: (r["kom2024"], r["aar"]))
+
+
+# ─── Vedums periode ───────────────────────────────────────────────────────────
+
+def bygg_vedum(election_rows: list, mapping: dict, navn: dict) -> list:
+    """Stortingsvalgene 2013–2025 med alle partier og alle stemmeberettigede."""
+    stemmer, total, berettiget = defaultdict(int), defaultdict(int), defaultdict(int)
+    for r in election_rows:
+        if r["table"] == "08092" and r["year"] in VEDUM_AAR:
+            kom = mapping[r["code"]]
+            stemmer[kom, r["year"], PARTIES.get(r["party"], "Andre")] += r["votes"]
+            total[kom, r["year"]] += r["votes"]
+    for r in les_ssb("08093_stemmeberettigede.csv"):
+        berettiget[mapping[r["region"][:4]], int(r["aar"])] += int(r["stemmeberettigede"])
+
+    rows = []
+    for kom, aar in sorted(total):
+        t, b = total[kom, aar], berettiget[kom, aar]
+        for parti in [*PARTIES.values(), "Andre"]:
+            n = stemmer[kom, aar, parti]
+            rows.append({"kom2024": kom, "navn": navn[kom], "aar": aar, "parti": parti,
+                         "stemmer": n, "godkjente_stemmer": t, "stemmeberettigede": b,
+                         "prosent": round(100 * n / t, 2),
+                         "prosent_av_stemmeberettigede": round(100 * n / b, 2)})
+    return rows
+
+
+# ─── Kontroll mot SSB ─────────────────────────────────────────────────────────
+
+def kontroller(sv_rows: list, kv_rows: list, vedum: list, pop: list, mapping: dict):
+    """Stopper hvis tallene ikke stemmer med SSBs egne."""
+    feil = []
+    land = {(int(r["aar"]), r["parti"]): int(r["stemmer"]) for r in les_ssb("08092_hele_landet.csv")}
+
+    sum_sv = defaultdict(int)
+    for r in sv_rows:
+        sum_sv[r["aar"], r["parti"]] += r["stemmer"]
+    for (aar, parti), n in land.items():
+        if parti in PARTIES and sum_sv[aar, parti] != n:
+            feil.append(f"stortingsvalg {aar} {PARTIES[parti]}: {sum_sv[aar, parti]} mot SSB {n}")
+    for aar in VEDUM_AAR:
+        egne = sum(r["stemmer"] for r in vedum if r["aar"] == aar)
+        ssb = sum(n for (a, _), n in land.items() if a == aar)
+        if egne != ssb:
+            feil.append(f"alle partier {aar}: {egne} mot SSB {ssb}")
+
+    # Folketallet per 2024-kommune viser om hver gamle kommune er lagt til rett sted
+    fasit = {(r["kom2024"], r["aar"]): r["befolkning"] for r in pop}
+    egne = defaultdict(int)
+    for r in les_ssb("07459_befolkning_utvalg.csv"):
+        egne[mapping[r["region"][:4]], int(r["aar"])] += int(r["befolkning"])
+    fullt = {aar for aar in {a for _, a in egne} if sum(a == aar for _, a in egne) == ANTALL_ENHETER}
+    avvik = [(k, n, fasit.get(k)) for k, n in egne.items() if k[1] in fullt and fasit.get(k) != n]
+    if avvik:
+        feil.append(f"folketall avviker fra SSB: {avvik[:10]}")
+
+    for navn, rader in [("stortingsvalg", sv_rows), ("kommunevalg", kv_rows), ("befolkning", pop)]:
+        per_aar = defaultdict(set)
+        for r in rader:
+            per_aar[r["aar"]].add(r["kom2024"])
+        for aar, k in per_aar.items():
+            if len(k) != ANTALL_ENHETER:
+                feil.append(f"{navn} {aar}: {len(k)} enheter")
+    if any(r["befolkning"] == 0 for r in pop):
+        feil.append("folketall på 0")
+
+    if feil:
+        sys.exit("KONTROLL FEILET:\n  " + "\n  ".join(feil))
+    print(f"  Landstall stemmer med SSB. Folketall stemmer for {len(fullt)} år: {sorted(fullt)}")
 
 
 # ─── CSV output ───────────────────────────────────────────────────────────────
@@ -530,65 +523,28 @@ def write_csv(rows: list, path: Path, fieldnames: list):
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
 def main():
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--tool-results-dir", type=Path, default=DEFAULT_TOOL_RESULTS)
-    args = parser.parse_args()
-
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-
-    print("=== hent_data.py: Prosesserer SSB-data ===\n")
-
-    # 1. Last inn alle nedlastede filer
-    print("1. Leser nedlastede SSB-filer...")
-    election_rows, pop_rows = load_all_files(args.tool_results_dir)
-
-    # 2. Bygg kommunekodeindeks
-    print("\n2. Bygger kommunekodeindeks...")
-    region_index = build_region_index(election_rows)
-    print(f"  Unike kommunekoder i valgdata: {len(region_index)}")
-
-    # 3. Last inn grensemapping (1987–1998 + kommunereform 1999–2024)
-    print("\n3. Laster grenser_mapping.csv + kommunereform_mapping.csv...")
+    print("=== hent_data.py: Regner om SSB-data ===\n")
+    election_rows = load_elections()
+    # Folketallet har også koder som bare gjaldt i 2018–2019, uten stortingsvalg
+    befolkede = [dict(zip(("code", "name", "start_yr", "end_yr"), parse_election_region(r["region"])))
+                 for r in les_ssb("07459_befolkning_utvalg.csv")]
+    region_index = build_region_index(election_rows + befolkede)
     supplement, boundary = load_grenser_mapping()
-
-    # 4. Bygg mapping til 2024-koder
-    print("\n4. Bygger historisk → 2024 kommunemapping...")
     mapping = build_municipality_mapping(region_index, supplement, boundary)
 
-    # 5. Lagre mapping
+    kol = ["kom2024", "navn", "aar", "parti", "stemmer", "total_stemmer", "prosent"]
+    sv_rows = add_totals_and_pct(aggregate_election(election_rows, mapping, region_index, "08092"))
+    kv_rows = add_totals_and_pct(aggregate_election(election_rows, mapping, region_index, "01180"))
+    pop = process_population(mapping)
+    vedum = bygg_vedum(election_rows, mapping, {r["kom2024"]: r["navn"] for r in sv_rows})
+
+    kontroller(sv_rows, kv_rows, vedum, pop, mapping)
+
     save_mapping_csv(mapping, region_index)
-
-    # 6. Aggreger stortingsvalg
-    print("\n5. Aggregerer stortingsvalg til 2024-grenser...")
-    sv_rows = aggregate_election(election_rows, mapping, region_index, "08092")
-    sv_rows = add_totals_and_pct(sv_rows)
-    write_csv(sv_rows, PROCESSED_DIR / "stortingsvalg_2024.csv",
-              ["kom2024", "navn", "aar", "parti", "stemmer", "total_stemmer", "prosent"])
-
-    # 7. Aggreger kommunestyrevalg
-    print("\n6. Aggregerer kommunestyrevalg til 2024-grenser...")
-    kv_rows = aggregate_election(election_rows, mapping, region_index, "01180")
-    kv_rows = add_totals_and_pct(kv_rows)
-    write_csv(kv_rows, PROCESSED_DIR / "kommunestyrevalg_2024.csv",
-              ["kom2024", "navn", "aar", "parti", "stemmer", "total_stemmer", "prosent"])
-
-    # 8. Befolkning (allerede aggregert)
-    print("\n7. Prosesserer befolkningsdata...")
-    pop = process_population(pop_rows)
-    write_csv(pop, PROCESSED_DIR / "befolkning_2024.csv",
-              ["kom2024", "navn", "aar", "befolkning"])
-
-    # 9. Sammendrag
-    print("\n=== Ferdig ===")
-    sv_years = sorted({r["aar"] for r in sv_rows})
-    kv_years = sorted({r["aar"] for r in kv_rows})
-    pop_years = sorted({r["aar"] for r in pop})
-    komm = sorted({r["kom2024"] for r in sv_rows})
-    print(f"  Stortingsvalg: {sv_years}")
-    print(f"  Kommunevalg:   {kv_years}")
-    print(f"  Befolkning:    {pop_years[0]}–{pop_years[-1]}")
-    print(f"  Kommuner (2024): {len(komm)}")
+    write_csv(sv_rows, PROCESSED_DIR / "stortingsvalg_2024.csv", kol)
+    write_csv(kv_rows, PROCESSED_DIR / "kommunestyrevalg_2024.csv", kol)
+    write_csv(pop, PROCESSED_DIR / "befolkning_2024.csv", ["kom2024", "navn", "aar", "befolkning"])
+    write_csv(vedum, PROCESSED_DIR / "vedum_stortingsvalg.csv", list(vedum[0]))
 
 
 if __name__ == "__main__":
